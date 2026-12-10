@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <stdexcept>
@@ -36,6 +37,58 @@
 #endif
 
 namespace {
+static constexpr int kMaxScatterSegments = 8;
+
+struct scatter_segment {
+    void * base;
+    size_t len;
+};
+
+// Fail-fast guard for the thread_local dummy scratch. thread_local storage is
+// only safe while no nested invocation on the same thread can reach it; this
+// converts a future reentrancy bug into a deterministic exception instead of
+// silent corruption. The guard lives for the entire read_expert_directv call,
+// so the scratch stays reserved while readv_span is in flight. readv_span must
+// never call back into read_expert_directv; if that invariant ever changes, the
+// guard must be widened or replaced (fail-fast is a safety net, not a
+// substitute for the invariant).
+struct dummy_scratch_guard {
+    bool & in_flight;
+    bool active = false;
+
+    explicit dummy_scratch_guard(bool & flag) : in_flight(flag) {}
+    dummy_scratch_guard(const dummy_scratch_guard &) = delete;
+    dummy_scratch_guard & operator=(const dummy_scratch_guard &) = delete;
+
+    void acquire() {
+        if (in_flight) {
+            throw std::runtime_error("MoE dummy scratch reentrancy detected");
+        }
+        in_flight = true;
+        active = true;
+    }
+
+    ~dummy_scratch_guard() {
+        if (active) {
+            in_flight = false;
+        }
+    }
+};
+
+template <typename Offset>
+static bool offset_fits(size_t value) {
+    static_assert(std::numeric_limits<Offset>::is_integer,
+                  "file offset type must be an integer");
+    constexpr int offset_digits = std::numeric_limits<Offset>::digits;
+    constexpr int size_digits   = std::numeric_limits<size_t>::digits;
+    if constexpr (offset_digits >= size_digits) {
+        return true;
+    }
+    // This branch means Offset is strictly narrower than size_t, so its
+    // maximum is non-negative and the widening cast below preserves it.
+    return value <= static_cast<size_t>(std::numeric_limits<Offset>::max());
+}
+
 // Parallel pread threads per layer wave.
 //
 // This path is bandwidth-bound (measured: on-device decode time tracks total bytes
@@ -1432,54 +1485,165 @@ struct llama_moe_slot_runtime::impl {
         return fd;
     }
 
-    // read one contiguous file span into several disjoint buffers, adjusting the iovecs on partial reads
-    void readv_span(int fd, size_t offset, struct iovec * iov, int niov) {
-        {
-            size_t n = 0;
-            for (int i = 0; i < niov; ++i) {
-                n += iov[i].iov_len;
-            }
-            // 唯一能给出「完整 I/O」的埋点：主路径和预读 worker 都走这里。
-            // 只看 decode 行里的 bytes= 会漏掉预读读的字节（实测那是大头）。
-            io_bytes_all.fetch_add(n, std::memory_order_relaxed);
-            io_calls_all.fetch_add(1, std::memory_order_relaxed);
+    // Read one contiguous file span into several disjoint buffers. POSIX keeps
+    // preadv semantics; Windows serializes seek/read because all CRT
+    // descriptors share a file position.
+    void readv_span(int fd, size_t offset, const scatter_segment * segs, int nsegs) {
+        if (nsegs < 0 || nsegs > kMaxScatterSegments ||
+            (nsegs != 0 && segs == nullptr)) {
+            throw std::runtime_error("invalid MoE scatter segments");
         }
+
+#ifdef _WIN32
+        using os_offset = __int64;
+#else
+        using os_offset = off_t;
+#endif
+
+        // Validate the entire requested range before touching counters.
+        // Counters keep the existing meaning: requested bytes and one call,
+        // not successfully completed bytes.
         size_t total = 0;
-        for (int i = 0; i < niov; ++i) {
-            total += iov[i].iov_len;
+        for (int i = 0; i < nsegs; ++i) {
+            if (segs[i].len != 0 && segs[i].base == nullptr) {
+                throw std::runtime_error("null MoE scatter destination");
+            }
+            if (segs[i].len > std::numeric_limits<size_t>::max() - total) {
+                throw std::runtime_error("MoE scatter length overflow");
+            }
+            total += segs[i].len;
         }
+        if (total != 0) {
+            if (!offset_fits<os_offset>(offset)) {
+                throw std::runtime_error("MoE starting offset is not representable");
+            }
+            if (total > std::numeric_limits<size_t>::max() - offset) {
+                throw std::runtime_error("MoE file range overflow");
+            }
+            // The last byte read is offset + total - 1 (inclusive). Validate
+            // that byte, not the exclusive end: a span ending exactly at the
+            // OS offset maximum is still readable. end_offset >= 1 here, so
+            // subtracting one cannot underflow.
+            const size_t end_offset = offset + total;
+            if (!offset_fits<os_offset>(end_offset - 1)) {
+                throw std::runtime_error("MoE last byte does not fit OS offset");
+            }
+        }
+
+        io_bytes_all.fetch_add(total, std::memory_order_relaxed);
+        io_calls_all.fetch_add(1, std::memory_order_relaxed);
+
         size_t done = 0;
         while (done < total) {
-            struct iovec cur[8];
-            int cn = 0;
+            // end_offset was validated above, so current fits the OS type.
+            const size_t current = offset + done;
+
+            // Locate the first segment that still has bytes to read.
             size_t skip = done;
-            for (int i = 0; i < niov; ++i) {
-                if (skip >= iov[i].iov_len) {
-                    skip -= iov[i].iov_len;
+            int first = 0;
+            while (first < nsegs &&
+                   (segs[first].len == 0 || skip >= segs[first].len)) {
+                if (segs[first].len != 0) {
+                    skip -= segs[first].len;
+                }
+                ++first;
+            }
+            if (first == nsegs) {
+                throw std::runtime_error("invalid MoE scatter progress");
+            }
+
+#ifdef _WIN32
+            // Hold io_mutex across seek and every read of this span.
+            std::lock_guard<std::mutex> lock(io_mutex);
+            if (_lseeki64(fd, static_cast<__int64>(current), SEEK_SET) < 0) {
+                throw std::runtime_error(format(
+                    "failed to seek MoE experts at offset %zu", current));
+            }
+
+            size_t consumed = 0;
+            for (int i = first; i < nsegs; ++i) {
+                const size_t in_segment = (i == first) ? skip : 0;
+                if (in_segment >= segs[i].len) {
                     continue;
                 }
-                cur[cn].iov_base = (uint8_t *) iov[i].iov_base + skip;
-                cur[cn].iov_len  = iov[i].iov_len - skip;
-                skip = 0;
-                cn++;
+                auto * dst = static_cast<uint8_t *>(segs[i].base) + in_segment;
+                size_t remain = segs[i].len - in_segment;
+                while (remain != 0) {
+                    // _read returns int; never request more than INT_MAX.
+                    const unsigned int request = static_cast<unsigned int>(
+                        std::min<size_t>(remain,
+                            static_cast<size_t>(std::numeric_limits<int>::max())));
+                    const int got = _read(fd, dst, request);
+                    if (got < 0 && errno == EINTR) {
+                        continue;
+                    }
+                    if (got <= 0) {
+                        // current + consumed <= end_offset <= os_offset max.
+                        throw std::runtime_error(format(
+                            "failed to read MoE experts at offset %zu",
+                            current + consumed));
+                    }
+                    const size_t read_now = static_cast<size_t>(got);
+                    dst += read_now;
+                    remain -= read_now;
+                    consumed += read_now;
+                }
             }
-#ifdef _WIN32
-            std::lock_guard<std::mutex> lock(io_mutex);
-            if (_lseeki64(fd, (int64_t) (offset + done), SEEK_SET) < 0) {
-                throw std::runtime_error("failed to seek MoE experts");
+            // Unreachable by construction: `first` is chosen so skip <
+            // segs[first].len, and the inner loop reads segs[first] fully
+            // (EINTR retried). This guard only fires if that invariant is ever
+            // broken by a future refactor.
+            if (consumed == 0) {
+                throw std::runtime_error(format(
+                    "failed to read MoE experts at offset %zu", current));
             }
-            const ssize_t result = _read(fd, cur[0].iov_base, (unsigned int) cur[0].iov_len);
+            done += consumed;
 #else
-            const ssize_t result = preadv(fd, cur, cn, (off_t) (offset + done));
-#endif
+            // preadv rejects a request whose iov_len sum exceeds SSIZE_MAX
+            // (EINVAL). Cap each call; the outer while loop continues with the
+            // remaining span. This also covers the end-exclusive fix: a span
+            // may legally end at off_t max with total == SSIZE_MAX + 1.
+            const size_t max_chunk =
+                static_cast<size_t>(std::numeric_limits<ssize_t>::max());
+            struct iovec cur[kMaxScatterSegments];
+            int ncur = 0;
+            size_t chunk = 0;
+            for (int i = first; i < nsegs; ++i) {
+                const size_t in_segment = (i == first) ? skip : 0;
+                if (in_segment >= segs[i].len) {
+                    continue;
+                }
+                size_t len = segs[i].len - in_segment;
+                const size_t room = max_chunk - chunk;
+                if (room == 0) {
+                    break;
+                }
+                if (len > room) {
+                    len = room;
+                }
+                cur[ncur].iov_base =
+                    static_cast<uint8_t *>(segs[i].base) + in_segment;
+                cur[ncur].iov_len = len;
+                chunk += len;
+                ++ncur;
+                if (chunk == max_chunk) {
+                    break;
+                }
+            }
+            if (ncur == 0) {
+                throw std::runtime_error("invalid MoE scatter progress");
+            }
+            const ssize_t result =
+                preadv(fd, cur, ncur, static_cast<off_t>(current));
             if (result < 0 && errno == EINTR) {
                 continue;
             }
             if (result <= 0) {
                 throw std::runtime_error(format(
-                    "failed to read MoE experts at offset %zu", offset + done));
+                    "failed to read MoE experts at offset %zu", current));
             }
-            done += (size_t) result;
+            done += static_cast<size_t>(result);
+#endif
         }
     }
 
@@ -1516,39 +1680,87 @@ struct llama_moe_slot_runtime::impl {
         const size_t base   = window_mode ? state.dec_pack_base   : state.pack_base;
         const size_t stride = window_mode ? state.dec_pack_stride : state.pack_stride;
 
-        struct iovec iov[8];
+        scatter_segment segs[kMaxScatterSegments];
         const int n = (int) order.size();
-        if (n <= 0 || n > 8) {
-            throw std::runtime_error("invalid MoE packed family count for preadv");
+        if (n <= 0 || n > kMaxScatterSegments) {
+            throw std::runtime_error("invalid MoE packed family count");
         }
+
+        if (expert < 0) {
+            throw std::runtime_error("invalid negative MoE expert index");
+        }
+        const size_t expert_index = static_cast<size_t>(expert);
+        if (stride != 0 &&
+            expert_index > (std::numeric_limits<size_t>::max() - base) / stride) {
+            throw std::runtime_error("MoE expert offset overflow");
+        }
+        const size_t offset = base + expert_index * stride;
+
         size_t nbytes = 0;
         size_t max_exp = 0;
         for (int i = 0; i < n; ++i) {
             max_exp = std::max(max_exp, bindings[order[(size_t) i]].entry->bytes_per_expert);
         }
+        // Guard MUST outlive readv_span below. If it is scoped to the mode==1
+        // block, the reentrancy window during preadv/_read is unprotected and a
+        // future callback from readv_span into read_expert_directv would silently
+        // realloc dummy_scratch under the in-flight segments (UB). Keep it here.
+        thread_local bool dummy_scratch_in_flight = false;
+        dummy_scratch_guard dummy_guard(dummy_scratch_in_flight);
+
         if (mode == 1) {
-            // dummy：读进一块常驻 scratch（不碰 GPU 缓冲区）。同样是真读盘，
-            // 所以 I/O 量与正常模式一致，差别只有「数据落到哪里」。
-            static std::vector<uint8_t> scratch;
-            if (scratch.size() < max_exp) {
-                scratch.resize(max_exp);
+            dummy_guard.acquire();
+            // Owner-approved B: disjoint destination per segment.
+            // thread_local: footprint scales with number of threads that ever hit
+            // dummy mode (up to ~n*max_exp per thread, persisted for thread lifetime).
+            // Accepted trade-off for race-free dummy benchmark and stable pointers.
+            thread_local std::vector<uint8_t> dummy_scratch;
+            if (max_exp != 0 &&
+                static_cast<size_t>(n) >
+                    std::numeric_limits<size_t>::max() / max_exp) {
+                throw std::runtime_error("MoE dummy scratch size overflow");
+            }
+            const size_t needed = static_cast<size_t>(n) * max_exp;
+            if (dummy_scratch.size() < needed) {
+                dummy_scratch.resize(needed);
             }
             for (int i = 0; i < n; ++i) {
                 const binding & b = bindings[order[(size_t) i]];
-                iov[i].iov_base = scratch.data();
-                iov[i].iov_len  = b.entry->bytes_per_expert;
-                nbytes += b.entry->bytes_per_expert;
+                const size_t len = b.entry->bytes_per_expert;
+                if (len > std::numeric_limits<size_t>::max() - nbytes) {
+                    throw std::runtime_error("MoE byte count overflow");
+                }
+                segs[i].base = len == 0
+                    ? nullptr
+                    : dummy_scratch.data() + static_cast<size_t>(i) * max_exp;
+                segs[i].len = len;
+                nbytes += len;
             }
         } else {
+            if (slot < 0) {
+                throw std::runtime_error("invalid negative MoE slot index");
+            }
+            const size_t slot_index = static_cast<size_t>(slot);
             for (int i = 0; i < n; ++i) {
                 const binding & b = bindings[order[(size_t) i]];
-                iov[i].iov_base = (uint8_t *) b.tensor->data + (size_t) slot * b.entry->bytes_per_expert;
-                iov[i].iov_len  = b.entry->bytes_per_expert;
-                nbytes += b.entry->bytes_per_expert;
+                const size_t len = b.entry->bytes_per_expert;
+                if (len != 0 && b.tensor->data == nullptr) {
+                    throw std::runtime_error("null MoE tensor data");
+                }
+                if (len != 0 &&
+                    slot_index > std::numeric_limits<size_t>::max() / len) {
+                    throw std::runtime_error("MoE slot offset overflow");
+                }
+                if (len > std::numeric_limits<size_t>::max() - nbytes) {
+                    throw std::runtime_error("MoE byte count overflow");
+                }
+                segs[i].base = static_cast<uint8_t *>(b.tensor->data) +
+                               slot_index * len;
+                segs[i].len = len;
+                nbytes += len;
             }
         }
         const int fd = fd_for(path);
-        const size_t offset = base + (size_t) expert * stride;
 
         if (mode == 2) {
             // 记账照做（让上层以为读成功了），但不落盘 —— 用于隔离 I/O 与结构开销。
@@ -1568,7 +1780,7 @@ struct llama_moe_slot_runtime::impl {
         }
 
         const int64_t t0 = now_ns();
-        readv_span(fd, offset, iov, n);
+        readv_span(fd, offset, segs, n);
         const int64_t dt = now_ns() - t0;
         stats.pread_ns.fetch_add(dt, std::memory_order_relaxed);
         stats.n_bytes.fetch_add(nbytes, std::memory_order_relaxed);
